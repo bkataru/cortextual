@@ -337,6 +337,43 @@ impl NewMemory {
     }
 }
 
+/// Unverified fields read from storage, passed to [`Memory::restore`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredMemory {
+    /// The memory's id.
+    pub id: MemoryId,
+    /// The scope the memory belongs to
+    pub scope: Scope,
+    /// The kind of knowledge.
+    pub kind: MemoryKind,
+    /// The text.
+    pub text: String,
+    /// How important the memory is, from 0 to [`Memory::MAX_IMPORTANCE`].
+    pub importance: f32,
+    /// How confident the extractor was, from 0 to 1.
+    pub confidence: f32,
+    /// The trust level.
+    pub trust: Trust,
+    /// Where the memory is in its life cycle.
+    pub status: MemoryStatus,
+    /// Inclusive lower bound of the valid-time interval, if bounded.
+    pub valid_from: Option<Timestamp>,
+    /// Exclusive upper bound of the valid-time interval, if bounded.
+    pub valid_to: Option<Timestamp>,
+    /// When the system recorded the memory (record time).
+    pub recorded_at: Timestamp,
+    /// When the memory stopped being treated as current, if superseded.
+    pub superseded_at: Option<Timestamp>,
+    /// The memory that replaced this one, if superseded.
+    pub superseded_by: Option<MemoryId>,
+    /// The episodes the memory was derived from, in first-seen order.
+    pub sources: Vec<EpisodeId>,
+    /// When the memory was last recalled, or recorded if it never was.
+    pub last_accessed: Timestamp,
+    /// How many times the memory has been recalled.
+    pub access_count: u32,
+}
+
 /// A stored memory.
 ///
 /// The text, scope, kind, scores, trust, sources, and recording time never
@@ -372,6 +409,80 @@ impl Memory {
 
     /// The largest importance score.
     pub const MAX_IMPORTANCE: f32 = 10.0;
+
+    /// Reconstructs a [`Memory`] from stored fields and re-verifies all
+    /// invariants.
+    ///
+    /// Checks text presence and length, bounded finite access, a non-inverted
+    /// valid interval, supersession consistency, and duplicate-free sources.
+    /// That turns silent database corruption or manual edits into an error on
+    /// read.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::CorruptData`] if any field violates [`Memory`]
+    /// invariants.
+    pub fn restore(raw: StoredMemory) -> Result<Self> {
+        let id = raw.id;
+        let corrupt = |err: Error| Error::CorruptData(format!("memory {id}: {err}"));
+
+        validate_text(&raw.text).map_err(corrupt)?;
+        let importance =
+            check_score("importance", raw.importance, Self::MAX_IMPORTANCE).map_err(corrupt)?;
+        let confidence = check_score("confidence", raw.confidence, 1.0).map_err(corrupt)?;
+        let valid = Interval::new(raw.valid_from, raw.valid_to).map_err(corrupt)?;
+
+        match (raw.status, raw.superseded_at, raw.superseded_by) {
+            (MemoryStatus::Superseded, Some(at), Some(successor)) => {
+                if at < raw.recorded_at {
+                    return Err(Error::CorruptData(format!(
+                        "memory {id} was superseded before it was recorded"
+                    )));
+                }
+                if successor == id {
+                    return Err(Error::CorruptData(format!("memory {id} supersedes itself")));
+                }
+            }
+            (MemoryStatus::Superseded, _, _) => {
+                return Err(Error::CorruptData(format!(
+                    "memory {id} is superseded without both superseded_at and superseded_by"
+                )));
+            }
+            (_, None, None) => {}
+            _ => {
+                return Err(Error::CorruptData(format!(
+                    "memory {id} is {} but carries supersession metadata",
+                    raw.status
+                )));
+            }
+        }
+
+        for (index, &source) in raw.sources.iter().enumerate() {
+            if raw.sources[..index].contains(&source) {
+                return Err(Error::CorruptData(format!(
+                    "memory {id} has duplicate source episode {source}"
+                )));
+            }
+        }
+
+        Ok(Self {
+            id,
+            scope: raw.scope,
+            kind: raw.kind,
+            text: raw.text,
+            importance,
+            confidence,
+            trust: raw.trust,
+            status: raw.status,
+            valid,
+            recorded_at: raw.recorded_at,
+            superseded_at: raw.superseded_at,
+            superseded_by: raw.superseded_by,
+            sources: raw.sources,
+            last_accessed: raw.last_accessed,
+            access_count: raw.access_count,
+        })
+    }
 
     /// The memory's id.
     pub fn id(&self) -> MemoryId {
@@ -593,6 +704,27 @@ mod tests {
 
     fn authored(text: &str) -> Result<NewMemory> {
         NewMemory::authored(scope("acme/alice//"), MemoryKind::Semantic, text)
+    }
+
+    fn stored(m: &Memory) -> StoredMemory {
+        StoredMemory {
+            id: m.id(),
+            scope: m.scope().clone(),
+            kind: m.kind(),
+            text: m.text().to_owned(),
+            importance: m.importance(),
+            confidence: m.confidence(),
+            trust: m.trust(),
+            status: m.status(),
+            valid_from: m.valid().start(),
+            valid_to: m.valid().end(),
+            recorded_at: m.recorded_at(),
+            superseded_at: m.superseded_at(),
+            superseded_by: m.superseded_by(),
+            sources: m.sources().to_vec(),
+            last_accessed: m.last_accessed(),
+            access_count: m.access_count(),
+        }
     }
 
     #[test]
@@ -1009,5 +1141,106 @@ mod tests {
         // What is current today?
         assert_eq!(paris.status(), MemoryStatus::Superseded);
         assert_eq!(berlin.status(), MemoryStatus::Active);
+    }
+
+    #[test]
+    fn restore_round_trips_active_and_superseded_memories() {
+        let mut m = memory();
+        m.touch(secs(150));
+        assert_eq!(Memory::restore(stored(&m)).unwrap(), m);
+
+        let successor = MemoryId::generate_at(secs(200)).unwrap();
+        m.supersede(successor, secs(180), secs(200)).unwrap();
+        assert_eq!(Memory::restore(stored(&m)).unwrap(), m);
+    }
+
+    #[test]
+    fn restore_rejects_bad_text_scores_and_intervals() {
+        let base = memory();
+        let bad_cases = [
+            StoredMemory {
+                text: "   ".to_owned(),
+                ..stored(&base)
+            },
+            StoredMemory {
+                text: "x".repeat(Memory::MAX_TEXT_BYTES + 1),
+                ..stored(&base)
+            },
+            StoredMemory {
+                importance: 10.1,
+                ..stored(&base)
+            },
+            StoredMemory {
+                importance: f32::NAN,
+                ..stored(&base)
+            },
+            StoredMemory {
+                confidence: -0.1,
+                ..stored(&base)
+            },
+            StoredMemory {
+                valid_from: Some(secs(50)),
+                valid_to: Some(secs(40)),
+                ..stored(&base)
+            },
+        ];
+
+        for bad in bad_cases {
+            let err = Memory::restore(bad).unwrap_err();
+            assert!(matches!(err, Error::CorruptData(_)), "{err}");
+        }
+    }
+
+    #[test]
+    fn restore_rejects_inconsistent_supersession_and_duplicate_sources() {
+        let base = memory();
+        let successor = MemoryId::generate_at(secs(200)).unwrap();
+        let ep = EpisodeId::generate_at(secs(10)).unwrap();
+
+        let bad_cases = [
+            StoredMemory {
+                status: MemoryStatus::Superseded,
+                superseded_at: Some(secs(200)),
+                superseded_by: None,
+                ..stored(&base)
+            },
+            StoredMemory {
+                status: MemoryStatus::Superseded,
+                superseded_at: None,
+                superseded_by: Some(successor),
+                ..stored(&base)
+            },
+            StoredMemory {
+                status: MemoryStatus::Superseded,
+                superseded_at: Some(secs(99)),
+                superseded_by: Some(successor),
+                ..stored(&base)
+            },
+            StoredMemory {
+                status: MemoryStatus::Superseded,
+                superseded_at: Some(secs(200)),
+                superseded_by: Some(base.id()),
+                ..stored(&base)
+            },
+            StoredMemory {
+                superseded_at: Some(secs(200)),
+                superseded_by: None,
+                ..stored(&base)
+            },
+            StoredMemory {
+                superseded_at: None,
+                superseded_by: Some(successor),
+                ..stored(&base)
+            },
+            StoredMemory {
+                sources: vec![ep, ep],
+                ..stored(&base)
+            },
+        ];
+
+        for bad in bad_cases {
+            let err = Memory::restore(bad).unwrap_err();
+            assert!(matches!(err, Error::CorruptData(_)), "{err}");
+        }
     }
 }

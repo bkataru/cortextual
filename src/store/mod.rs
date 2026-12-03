@@ -20,9 +20,11 @@
 
 mod codec;
 mod episodes;
+mod memories;
 mod migrate;
 #[cfg(test)]
 mod schema_tests;
 mod sqlite;
 
+pub use memories::MemoryFilter;
 pub use sqlite::SqliteStore;

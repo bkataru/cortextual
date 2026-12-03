@@ -47,6 +47,16 @@ pub enum Error {
     #[error("invalid memory: {0}")]
     InvalidMemory(String),
 
+    /// A requested record does not exist in the store, or is outside the
+    /// caller's scope.
+    #[error("{kind} {id} not found")]
+    NotFound {
+        /// Which kind of record was requested, such as `"memory"`.
+        kind: &'static str,
+        /// The identifier that was requested.
+        id: String,
+    },
+
     /// An embedder adapter failed, for example on a network error or a
     /// missing model file. The underlying error is available through
     /// [`std::error::Error::source`].
@@ -116,6 +126,18 @@ mod tests {
         assert_eq!(
             err.to_string(),
             r#"invalid memory id "not-a-uuid": expected 36 characters"#
+        );
+    }
+
+    #[test]
+    fn not_found_names_kind_and_id() {
+        let err = Error::NotFound {
+            kind: "memory",
+            id: "018f0000-0000-7000-8000-000000000000".to_owned(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "memory 018f0000-0000-7000-8000-000000000000 not found"
         );
     }
 

@@ -87,11 +87,6 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<()> {
 /// Applies one migration atomically: the schema, the application id, and the
 /// new version all land together, or none of them do.
 fn apply(conn: &mut Connection, migration: &Migration) -> Result<()> {
-    // TODO: i dont like the repetition of .map_err(Error::storage)? here,
-    // is there a way to design this better? or do error propagation/handling differently so as to not need
-    // to map errors at every step of the way for this function?
-    // or is this the idiomatic/recommended way to go about it here?
-
     let tx = conn.transaction().map_err(Error::storage)?;
     tx.pragma_update(None, "application_id", APPLICATION_ID)
         .map_err(Error::storage)?;
