@@ -11,11 +11,11 @@ Goals:
 - Deterministic core. Anything that touches an LLM, an embedding model, a decision model, or the network, sits behind a trait and has a fake/mock for tests.
 - Temporal correctness. We can answer both "what was true at time T" and "what did we believe at time T".
 - Bounded context. Prompt assembly respects a token budget and degrades in a predictable order.
-- Safe by construction. Scope isolation, provenance, and trust live in the types.
+- Safe by construction. Scope isolation, provenance, and trust live in the types, not in a later patch.
 
 Non-goals, for now:
 
-- Multi-noe or hosted operations.
+- Multi-node or hosted operations.
 - Running LLM inference ourselves.
 - Training or fine-tuning.
 
@@ -41,12 +41,14 @@ References:
 1. Episodes are the source of truth. They are immutable and append-only. Memories are a derived view that can be rebuilt from them.
 2. Writes are add-only. A changed fact does not overwrite the old one. The old one is superseded by closing its validity interval.
 3. LLMs sit at the edges. Extraction and importance scoring are behind traits. Fusion, rescoring, packing, and eviction are pure functions.
-4. Ports and adapters. `Embedder`, `Extractor`, `Tokenizer`, `Clock`, and `Store` are traits, and each has a deterministic mock/fake.
+4. Ports and adapters. `Embedder`, `Extractor`, `Tokenizer`, and `Clock` are traits, and each has a deterministic mock/fake. Durable storage is the concrete `SqliteStore`, tested with an in-memory SQLite database.
 5. `Scope` is a required argument on every read and write, so tenant isolation and context boundaries cannot be forgotten or bypassed.
 6. Retrieval is a pipeline: candidates, fusion, rescoring, diversification, budget packing.
 7. Every memory carries provenance (which episodes produced it) and a trust level.
 8. The core is synchronous. Async lives only at the network edges where it makes natural sense.
 9. Storage is SQLite for durability and FTS5, plus an in-process vector index that we write ourselves.
+10. Embeddings are derived data stored beside memories (keyed by memory id and embedding `model_id`), not on
+`Memory` itself, so re-embedding never mutates memory history.
 
 ## 4. High-level design
 
@@ -69,17 +71,17 @@ background        -> decay, merge, promote episodic to semantic, reflect, re-emb
 
 Two clocks on every fact:
 
-- Valid time (world time): when the fact was true in the world. Fields `valid_from`, `valid_to`.
-- Record time (system time): when we learned it and when we stopped believing it. Fields `recorded_at`, `superseded_at`.
+- Valid time (world time): when the fact was true in the world, held as a half-open `Interval` (`valid_from`, `valid_to`).
+- Record time (system time): when we learned it and when we stopped believing it (`recorded_at`, `superseded_at`).
 
 Below are approximate sketches, the real signatures live in the code.
 
 ```rust
 pub struct Scope {
-    tenant: String,
-    user: String,
-    agent: Option<String>,
-    session: Option<String>,
+    tenant: TenantId,
+    user: UserId,
+    agent: Option<AgentId>,
+    session: Option<SessionId>,
 }
 
 pub enum EpisodeKind {
@@ -91,6 +93,8 @@ pub enum EpisodeKind {
     Document,
 }
 
+// NewEpisode is the caller-supplied draft; Episode is stamped by the store
+// and re-verified on read-back via Episode::restore.
 pub struct Episode {
     id: EpisodeId,              // UUIDv7, time-sortable
     scope: Scope,
@@ -98,13 +102,15 @@ pub struct Episode {
     content: String,
     occurred_at: Timestamp,    // world time
     ingested_at: Timestamp,    // system time
-    content_hash: [u8, 32],    // blake3, for exact dedupe
+    content_hash: ContentHash,    // BLAKE3, for exact dedupe
 }
 
 pub enum MemoryKind { Semantic, Episodic, Procedural, Reflection }
-pub enum Trust { System, User, Tool, External }
-pub enum Status { Active, Superseded, Archived, Quarantined }
+pub enum Trust { System, User, Tool, External } // ordered least -> most trusted
+pub enum MemoryStatus { Active, Superseded, Archived, Quarantined }
 
+// NewMemory (from_episodes / authored) is the validated draft;
+// StoredMemory + Memory::restore re-verifies invariants on read-back.
 pub struct Memory {
     id: MemoryId,
     scope: Scope,
@@ -113,16 +119,14 @@ pub struct Memory {
     importance: f32,                     // 0.0 to 10.0
     confidence: f32,                     // 0.0 to 1.0
     trust: Trust,
-    status: Status,
-    valid_from: Option<Timestamp>,
-    valid_to: Option<Timestamp>,
+    status: MemoryStatus,
+    valid: Interval,                     // [valid_from, valid_to) 
     recorded_at: Timestamp,
     superseded_at: Option<Timestamp>,
     superseded_by: Option<MemoryId>,
     sources: Vec<EpisodeId>,             // provenance
     last_accessed: Timestamp,
     access_count: u32,
-    embed_model: String,                 // vectors are tagged so we can re-embed
 }
 
 pub struct Block {
@@ -189,12 +193,15 @@ Reflection. Accumulate the importance of new memories since the last reflection.
 
 - SQLite through rusqlite, with the bundled SQLite build.
 - Pragmas: `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`.
-- Schema versioning through `PRAGMA user_version`, applied by an ordered list of migrations.
-- Ids are UUIDv7, stored as 16-byte BLOBs.
+- Database ownership stamped in the header with `application_id` (`0x43585458`, `"CXTX"`); foreign or newer-version files are refused untouched.
+- Schema versioning through `PRAGMA user_version`, applied transactionally by an ordered list of migrations.
+- `CHECK` constraints and `BEFORE UPDATE` triggers enforce immutability of episodes, core memory fields, provenance, and final `superseded` state.
+- `seq INTEGER PRIMARY KEY` captures insertion order even when millisecond UUIDv7 timestamps tie.
+- Ids are UUIDv7, stored as 16-byte BLOBs; content hashes are BLAKE3, stored as 32-byte BLOBs.
 - Timestamps are `i64` microseconds since the Unix epoch.
-- Embeddings are stored as little-endian `f32` BLOBs, L2-normalized, tagged with the model id.
-- Full-text search uses an FTS5 external-content table over `memory.text`.
-- The vector index is loaded into RAM when the store opens: a contiguous row-major `Vec<f32>`, a parallel id vector, and a tombstone bitset. At 384 dimensions, 100k vectors is approx 150 MB.
+- Embeddings are stored as little-endian `f32` BLOBs, L2-normalized, tagged with the embedder's `model_id`.
+- Full-text search uses an FTS5 external-content table (`memory_fts`) kept in sync by triggers over `memory.text`.
+- The vector index is loaded into RAM when the store opens: a contiguous row-major `Vec<f32>`, a parallel id vector, and a tombstone bitset. At 384 dimensions, 100k vectors is about 150 MB.
 - If scan latency becomes a problem later on, we add int8 quantization first, then HNSW.
 
 ## 8. Security and governance
@@ -214,7 +221,7 @@ Reflection. Accumulate the importance of new memories since the last reflection.
 | 1 | Errors, ids, timestamps, scope |
 | 2 | Ports (`Clock`, `Embedder`, `Tokenizer`) and their mocks/fakes |
 | 3 | Episode and memory types, SQLite store, migrations |
-| 4 | Flat vector index, top-k heap, benchmark |
+| 4 | Flat vector index, top-k heap, embedding storage, benchmark |
 | 5 | RRF, rescoring, MMR, the `recall()` pipeline |
 | 6 | Blocks, budget packer, evictor, `build_context()` |
 | 7 | Extractor port, dedupe, supersession, write pipeline |
